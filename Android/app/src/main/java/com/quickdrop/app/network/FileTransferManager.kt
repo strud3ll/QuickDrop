@@ -67,6 +67,13 @@ object FileTransferManager {
         }
     }
 
+    fun appendTurboLog(context: Context, message: String) {
+        runCatching {
+            val logFile = File(context.cacheDir, "turbo_hotspot.log")
+            logFile.appendText("[${System.currentTimeMillis() / 1000}] $message\n")
+        }
+    }
+
     private fun queryFileMeta(context: Context, uri: Uri): Triple<String, Long, Long> {
         var name = "file_${System.currentTimeMillis()}"
         var size = -1L
@@ -120,6 +127,7 @@ object FileTransferManager {
             var turboSession: TurboHotspotSession? = null
             var hotspotStartedOnPc = false
             if (prefs.autoHotspot && !pc.viaTailscale && totalQueueBytes > TURBO_THRESHOLD_BYTES) {
+                appendTurboLog(context, "Upload queue ${formatSizeMb(totalQueueBytes)} > 100 MB -> requesting PC Turbo-Hotspot...")
                 runCatching {
                     val startReq = Request.Builder()
                         .url("http://${pc.host}:${pc.port}/api/hotspot/start")
@@ -135,24 +143,58 @@ object FileTransferManager {
                                 val pass = json.optString("password")
                                 val hostIp = json.optString("hostIp", "192.168.137.1")
                                 val port = json.optInt("port", pc.port)
+                                val band = json.optString("band", "5GHz")
                                 if (ssid.isNotBlank() && pass.isNotBlank()) {
-                                    turboSession = wifiBypass.connectToTurboHotspot(ssid, pass, hostIp, port)
+                                    appendTurboLog(context, "PC hotspot active (SSID=$ssid, band=$band, ip=$hostIp:$port). Connecting (20s timeout)...")
+                                    turboSession = wifiBypass.connectToTurboHotspot(
+                                        ssid = ssid,
+                                        password = pass,
+                                        hostIp = hostIp,
+                                        port = port,
+                                        band = band,
+                                        timeoutMs = 20_000L
+                                    )
                                 }
+                            } else {
+                                appendTurboLog(context, "PC hotspot unavailable -> fallback to home Wi-Fi.")
                             }
                         }
                     }
+                }.onFailure { err ->
+                    appendTurboLog(context, "Error requesting PC hotspot (${err.message}) -> fallback to home Wi-Fi.")
+                }
+            }
+
+            val turboClient = turboSession?.let { sess ->
+                val c = wifiBypass.createHttpClientForNetwork(sess.network, longTransfer = true)
+                val connectedOk = runCatching {
+                    val connReq = Request.Builder()
+                        .url("http://${sess.hostIp}:${sess.port}/api/hotspot/connected")
+                        .header("X-QuickDrop-Token", paired.authToken)
+                        .post("".toRequestBody(null))
+                        .build()
+                    c.newCall(connReq).execute().use { it.isSuccessful }
+                }.getOrDefault(false)
+
+                if (connectedOk) {
+                    appendTurboLog(context, "TURBO_HOTSPOT_CONNECTED handshake succeeded over ${sess.routeLabel}!")
+                    c
+                } else {
+                    appendTurboLog(context, "Hotspot TCP reachability check failed -> releasing and falling back to home Wi-Fi.")
+                    sess.release()
+                    turboSession = null
+                    null
                 }
             }
 
             val activeHost = turboSession?.hostIp ?: pc.host
             val activePort = turboSession?.port ?: pc.port
             val route = when {
-                turboSession != null -> "Турбо 5 ГГц"
+                turboSession != null -> turboSession!!.routeLabel
                 pc.viaTailscale -> "Tailscale"
                 else -> "Wi-Fi"
             }
-            val client = turboSession?.let { wifiBypass.createHttpClientForNetwork(it.network, longTransfer = true) }
-                ?: baseClient
+            val client = turboClient ?: baseClient
 
             var sentCount = 0
             try {
@@ -251,6 +293,16 @@ object FileTransferManager {
                 )
             }
             } finally {
+                if (hotspotStartedOnPc && turboClient != null && turboSession != null) {
+                    runCatching {
+                        val stopReq = Request.Builder()
+                            .url("http://${turboSession!!.hostIp}:${turboSession!!.port}/api/hotspot/stop")
+                            .header("X-QuickDrop-Token", paired.authToken)
+                            .post("".toRequestBody(null))
+                            .build()
+                        turboClient.newCall(stopReq).execute().close()
+                    }
+                }
                 turboSession?.release()
                 if (hotspotStartedOnPc) {
                     runCatching {
@@ -284,7 +336,7 @@ object FileTransferManager {
             val activeHost = turboSession?.hostIp ?: pc.host
             val activePort = turboSession?.port ?: pc.port
             val route = when {
-                turboSession != null -> "Турбо 5 ГГц"
+                turboSession != null -> turboSession.routeLabel
                 pc.viaTailscale -> "Tailscale"
                 else -> "Wi-Fi"
             }

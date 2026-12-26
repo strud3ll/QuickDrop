@@ -23,8 +23,12 @@ data class TurboHotspotSession(
     val network: Network,
     val hostIp: String,
     val port: Int,
+    val band: String,
     private val onRelease: () -> Unit
 ) {
+    val routeLabel: String
+        get() = if (band.equals("5GHz", ignoreCase = true)) "Турбо 5 ГГц" else "Турбо (хот-спот)"
+
     fun release() = onRelease()
 }
 
@@ -193,15 +197,17 @@ class WifiBypassNetwork(context: Context) {
     }
 
     /**
-     * Connects directly to the PC's 5 GHz Mobile Hotspot via `WifiNetworkSpecifier` without
-     * using mobile data. Returns `null` silently on timeout or failure so caller falls back to Wi-Fi.
+     * Connects directly to the PC's Mobile Hotspot via `WifiNetworkSpecifier` without
+     * using mobile data (`.removeCapability(NET_CAPABILITY_INTERNET)` is mandatory).
+     * Waits up to 20 seconds for user confirmation & DHCP.
      */
     suspend fun connectToTurboHotspot(
         ssid: String,
         password: String,
         hostIp: String,
         port: Int,
-        timeoutMs: Long = 15000L
+        band: String = "5GHz",
+        timeoutMs: Long = 20_000L
     ): TurboHotspotSession? {
         return withTimeoutOrNull(timeoutMs) {
             suspendCancellableCoroutine { cont ->
@@ -224,6 +230,7 @@ class WifiBypassNetwork(context: Context) {
                                     network = network,
                                     hostIp = hostIp,
                                     port = port,
+                                    band = band,
                                     onRelease = { runCatching { cm.unregisterNetworkCallback(this) } }
                                 )
                             )

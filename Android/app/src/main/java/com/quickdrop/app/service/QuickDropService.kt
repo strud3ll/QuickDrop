@@ -43,12 +43,15 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
+import java.util.Collections
 
 class QuickDropService : Service() {
 
@@ -140,6 +143,8 @@ class QuickDropService : Service() {
 
     @Volatile
     private var activeTurboSession: TurboHotspotSession? = null
+
+    private val processedOfferIds: MutableSet<String> = Collections.synchronizedSet( linkedSetOf() )
 
     private var connectionLoopJob: Job? = null
     private var screenshotObserver: ContentObserver? = null
@@ -409,10 +414,93 @@ class QuickDropService : Service() {
                 val password = json.optString("password")
                 val hostIp = json.optString("hostIp", "192.168.137.1")
                 val port = json.optInt("port", pc.port)
+                val band = json.optString("band", "5GHz")
                 if (ssid.isBlank() || password.isBlank()) return
+
                 scope.launch {
+                    FileTransferManager.appendTurboLog(
+                        this@QuickDropService,
+                        "Received TURBO_HOTSPOT_READY (SSID=$ssid, band=$band, ip=$hostIp:$port). Connecting (20s timeout)..."
+                    )
                     activeTurboSession?.release()
-                    activeTurboSession = wifiBypass.connectToTurboHotspot(ssid, password, hostIp, port)
+                    val session = wifiBypass.connectToTurboHotspot(
+                        ssid = ssid,
+                        password = password,
+                        hostIp = hostIp,
+                        port = port,
+                        band = band,
+                        timeoutMs = 20_000L
+                    )
+                    if (session == null) {
+                        FileTransferManager.appendTurboLog(
+                            this@QuickDropService,
+                            "WifiNetworkSpecifier returned null/timeout -> waiting for PC Wi-Fi fallback."
+                        )
+                        return@launch
+                    }
+
+                    activeTurboSession = session
+                    sendWsMessage(JSONObject().put("type", "TURBO_HOTSPOT_CONNECTED").toString())
+
+                    val turboHttp = wifiBypass.createHttpClientForNetwork(session.network, longTransfer = true)
+                    try {
+                        // Confirm TURBO_HOTSPOT_CONNECTED directly over hotspot TCP & fetch staged offers
+                        val offersJson = runCatching {
+                            val req = Request.Builder()
+                                .url("http://${session.hostIp}:${session.port}/api/hotspot/connected")
+                                .header("X-QuickDrop-Token", token)
+                                .post("".toRequestBody(null))
+                                .build()
+                            turboHttp.newCall(req).execute().use { resp ->
+                                if (!resp.isSuccessful) null else JSONObject(resp.body?.string() ?: "{}")
+                            }
+                        }.getOrNull()
+
+                        val offersArr = offersJson?.optJSONArray("offers")
+                        if (offersArr != null && offersArr.length() > 0) {
+                            FileTransferManager.appendTurboLog(
+                                this@QuickDropService,
+                                "TURBO_HOTSPOT_CONNECTED! Downloading ${offersArr.length()} file(s) over ${session.routeLabel}..."
+                            )
+                            for (i in 0 until offersArr.length()) {
+                                val offer = offersArr.getJSONObject(i)
+                                val fid = offer.optString("id")
+                                val fname = offer.optString("name", "file")
+                                if (fid.isBlank() || !processedOfferIds.add(fid)) continue
+
+                                val res = FileTransferManager.downloadFileFromPc(
+                                    context = this@QuickDropService,
+                                    wifiBypass = wifiBypass,
+                                    pc = pc,
+                                    token = token,
+                                    fileId = fid,
+                                    fileName = fname,
+                                    turboSession = session
+                                )
+                                res.onSuccess { downloaded ->
+                                    notifyFileReceived(downloaded)
+                                }
+                            }
+                        }
+                    } finally {
+                        runCatching {
+                            val stopReq = Request.Builder()
+                                .url("http://${session.hostIp}:${session.port}/api/hotspot/stop")
+                                .header("X-QuickDrop-Token", token)
+                                .post("".toRequestBody(null))
+                                .build()
+                            turboHttp.newCall(stopReq).execute().close()
+                        }
+                        sendWsMessage(JSONObject().put("type", "turbo_done").toString())
+                        session.release()
+                        if (activeTurboSession === session) {
+                            activeTurboSession = null
+                        }
+                        FileTransferManager.appendTurboLog(
+                            this@QuickDropService,
+                            "Turbo session released -> returning to home Wi-Fi."
+                        )
+                    }
                 }
             }
 
@@ -420,15 +508,8 @@ class QuickDropService : Service() {
                 val id = json.optString("id")
                 val name = json.optString("name", "file")
                 val hasTurbo = !json.isNull("turbo_host") && json.optString("turbo_host").isNotBlank()
-                if (id.isBlank()) return
+                if (id.isBlank() || !processedOfferIds.add(id)) return
                 scope.launch {
-                    if (hasTurbo && prefs.autoHotspot && activeTurboSession == null) {
-                        // Brief wait for TURBO_HOTSPOT_READY connection to finish
-                        repeat(20) {
-                            if (activeTurboSession != null) return@repeat
-                            delay(250)
-                        }
-                    }
                     val session = if (hasTurbo) activeTurboSession else null
                     try {
                         val res = FileTransferManager.downloadFileFromPc(

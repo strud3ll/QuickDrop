@@ -130,9 +130,10 @@ async fn run_local_ipc_server(state: Arc<SharedState>) {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        let _ = st.queue_files_for_phone(paths);
+                        // Acknowledge IPC immediately so Explorer never blocks while hotspot starts
                         let _ = write_half.write_all(b"OK\n").await;
                         let _ = write_half.flush().await;
+                        tokio::spawn(st.dispatch_outgoing_files(paths));
                         return;
                     }
                 }
@@ -179,6 +180,8 @@ fn main() {
         clipboard_guard: clipboard_guard.clone(),
         ws_tx: ws_tx.clone(),
         outgoing_files: Mutex::new(HashMap::new()),
+        pending_turbo_offers: Mutex::new(Vec::new()),
+        turbo_notify: tokio::sync::Notify::new(),
         on_status_change: Mutex::new(None),
     });
 
@@ -240,7 +243,7 @@ fn main() {
     // queue those files so they send automatically as soon as the phone connects.
     if !initial_send_paths.is_empty() {
         let paths: Vec<PathBuf> = initial_send_paths.into_iter().map(PathBuf::from).collect();
-        let _ = state.queue_files_for_phone(paths);
+        rt.spawn(state.clone().dispatch_outgoing_files(paths));
     }
 
     // Start Axum HTTP + WebSocket server on 0.0.0.0:53317 with 4 MB TCP buffers + TCP_NODELAY
@@ -366,10 +369,11 @@ fn main() {
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             if msg.message == WM_HOTKEY && msg.wParam == HOTKEY_SEND_ID as usize {
                 let st_hk = state.clone();
+                let handle = rt.handle().clone();
                 std::thread::spawn(move || {
                     let paths = hotspot::get_selected_explorer_paths();
                     if !paths.is_empty() {
-                        let _ = st_hk.queue_files_for_phone(paths);
+                        handle.spawn(st_hk.dispatch_outgoing_files(paths));
                     }
                 });
                 continue;
@@ -392,10 +396,11 @@ fn main() {
                         open_folder_in_explorer(&AppConfig::downloads_dir());
                     } else if event.id == id_send {
                         let state_send = state.clone();
+                        let handle = rt.handle().clone();
                         std::thread::spawn(move || {
                             let files: Vec<PathBuf> = pick_files_dialog();
                             if !files.is_empty() {
-                                let _ = state_send.queue_files_for_phone(files);
+                                handle.spawn(state_send.dispatch_outgoing_files(files));
                             }
                         });
                     } else if event.id == id_clip {
@@ -419,6 +424,7 @@ fn main() {
                             updater::check_and_apply_update().await;
                         });
                     } else if event.id == id_exit {
+                        hotspot::stop_turbo_hotspot("application exit");
                         PostQuitMessage(0);
                         std::process::exit(0);
                     }

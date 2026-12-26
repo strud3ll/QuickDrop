@@ -1,6 +1,8 @@
 use crate::clipboard::{write_windows_clipboard_png, write_windows_clipboard_text, ClipboardGuard};
 use crate::config::{generate_pin, AppConfig};
-use crate::hotspot::{start_turbo_hotspot, stop_turbo_hotspot, TURBO_THRESHOLD_BYTES};
+use crate::hotspot::{
+    log_hotspot, start_turbo_hotspot, stop_turbo_hotspot, TURBO_THRESHOLD_BYTES,
+};
 use crate::network::{collect_network_info, is_tailscale_ip};
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -54,6 +56,15 @@ pub struct PendingOutgoingFile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurboOfferItem {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub modified_ms: u64,
+    pub band: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum WsEvent {
     #[serde(rename = "clipboard_text")]
@@ -77,6 +88,8 @@ pub enum WsEvent {
         modified_ms: u64,
         #[serde(default)]
         turbo_host: Option<String>,
+        #[serde(default)]
+        turbo_band: Option<String>,
     },
     #[serde(rename = "TURBO_HOTSPOT_READY")]
     TurboHotspotReady {
@@ -85,7 +98,10 @@ pub enum WsEvent {
         #[serde(rename = "hostIp")]
         host_ip: String,
         port: u16,
+        band: String,
     },
+    #[serde(rename = "TURBO_HOTSPOT_CONNECTED")]
+    TurboHotspotConnected,
     #[serde(rename = "turbo_done")]
     TurboDone,
     #[serde(rename = "file_received")]
@@ -111,6 +127,8 @@ pub struct SharedState {
     pub clipboard_guard: Arc<ClipboardGuard>,
     pub ws_tx: broadcast::Sender<String>,
     pub outgoing_files: Mutex<HashMap<String, PendingOutgoingFile>>,
+    pub pending_turbo_offers: Mutex<Vec<TurboOfferItem>>,
+    pub turbo_notify: tokio::sync::Notify,
     pub on_status_change: Mutex<Option<Box<dyn Fn(ConnectionStatus) + Send + Sync>>>,
 }
 
@@ -141,7 +159,7 @@ impl SharedState {
         self.ws_tx.receiver_count() > 0
     }
 
-    pub fn queue_files_for_phone(&self, paths: Vec<PathBuf>) -> (Vec<String>, bool) {
+    pub async fn dispatch_outgoing_files(self: Arc<Self>, paths: Vec<PathBuf>) {
         let mut flat_files = Vec::new();
         for p in paths {
             collect_files_recursive(&p, &mut flat_files);
@@ -186,51 +204,112 @@ impl SharedState {
             });
         }
 
-        // If total queue > 100 MB and auto_hotspot is enabled, start 5 GHz Turbo-Hotspot first
-        let turbo_host = if connected && auto_hotspot && total_size > TURBO_THRESHOLD_BYTES {
-            if let Some(hs) = start_turbo_hotspot() {
-                let evt = WsEvent::TurboHotspotReady {
-                    ssid: hs.ssid,
-                    password: hs.password,
+        if prepared.is_empty() {
+            return;
+        }
+
+        // Insert all files into outgoing_files map immediately
+        {
+            let mut map = self.outgoing_files.lock().unwrap();
+            for pending in &prepared {
+                map.insert(pending.id.clone(), pending.clone());
+            }
+        }
+
+        if connected && auto_hotspot && total_size > TURBO_THRESHOLD_BYTES {
+            let hs_opt = tokio::task::spawn_blocking(start_turbo_hotspot)
+                .await
+                .ok()
+                .flatten();
+
+            if let Some(hs) = hs_opt {
+                // Stage pending offers so POST /api/hotspot/connected can return them directly over hotspot
+                {
+                    let mut po = self.pending_turbo_offers.lock().unwrap();
+                    *po = prepared
+                        .iter()
+                        .map(|p| TurboOfferItem {
+                            id: p.id.clone(),
+                            name: p.name.clone(),
+                            size: p.size,
+                            modified_ms: p.modified_ms,
+                            band: hs.band.clone(),
+                        })
+                        .collect();
+                }
+
+                let ready_evt = WsEvent::TurboHotspotReady {
+                    ssid: hs.ssid.clone(),
+                    password: hs.password.clone(),
                     host_ip: hs.host_ip.clone(),
                     port: hs.port,
+                    band: hs.band.clone(),
                 };
-                if let Ok(json) = serde_json::to_string(&evt) {
+                if let Ok(json) = serde_json::to_string(&ready_evt) {
                     let _ = self.ws_tx.send(json);
                 }
-                Some(hs.host_ip)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+                log_hotspot(&format!(
+                    "Sent TURBO_HOTSPOT_READY (SSID='{}', Band={}, IP={}:{}). Waiting up to 20s for TURBO_HOTSPOT_CONNECTED...",
+                    hs.ssid, hs.band, hs.host_ip, hs.port
+                ));
 
-        let mut names = Vec::new();
-        for pending in prepared {
-            let id = pending.id.clone();
-            let name = pending.name.clone();
-            let size = pending.size;
-            let modified_ms = pending.modified_ms;
-            if let Ok(mut map) = self.outgoing_files.lock() {
-                map.insert(id.clone(), pending);
-            }
+                // Wait up to 20 seconds for Android handshake confirmation
+                let wait_res = tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    self.turbo_notify.notified(),
+                )
+                .await;
 
-            if connected {
-                let evt = WsEvent::FileOffer {
-                    id,
-                    name: name.clone(),
-                    size,
-                    modified_ms,
-                    turbo_host: turbo_host.clone(),
-                };
-                if let Ok(json) = serde_json::to_string(&evt) {
-                    let _ = self.ws_tx.send(json);
+                if wait_res.is_ok() {
+                    log_hotspot("Handshake confirmed! TURBO_HOTSPOT_CONNECTED received within 20s.");
+                    // If offers weren't drained via HTTP /api/hotspot/connected (e.g. confirmed via WS), push via WS too
+                    let remaining: Vec<TurboOfferItem> = {
+                        let mut po = self.pending_turbo_offers.lock().unwrap();
+                        std::mem::take(&mut *po)
+                    };
+                    for item in remaining {
+                        let evt = WsEvent::FileOffer {
+                            id: item.id,
+                            name: item.name,
+                            size: item.size,
+                            modified_ms: item.modified_ms,
+                            turbo_host: Some(hs.host_ip.clone()),
+                            turbo_band: Some(hs.band.clone()),
+                        };
+                        if let Ok(json) = serde_json::to_string(&evt) {
+                            let _ = self.ws_tx.send(json);
+                        }
+                    }
+                    return;
+                } else {
+                    {
+                        let mut po = self.pending_turbo_offers.lock().unwrap();
+                        po.clear();
+                    }
+                    log_hotspot(
+                        "Timeout (20s) waiting for TURBO_HOTSPOT_CONNECTED. Stopping hotspot and falling back to regular Wi-Fi.",
+                    );
+                    stop_turbo_hotspot("20s handshake timeout");
                 }
             }
-            names.push(name);
         }
-        (names, connected)
+
+        // Standard Wi-Fi / Tailscale path (or fallback if hotspot unavailable / timed out)
+        if connected {
+            for pending in &prepared {
+                let evt = WsEvent::FileOffer {
+                    id: pending.id.clone(),
+                    name: pending.name.clone(),
+                    size: pending.size,
+                    modified_ms: pending.modified_ms,
+                    turbo_host: None,
+                    turbo_band: None,
+                };
+                if let Ok(json) = serde_json::to_string(&evt) {
+                    let _ = self.ws_tx.send(json);
+                }
+            }
+        }
     }
 }
 
@@ -256,6 +335,7 @@ pub fn build_router(state: Arc<SharedState>) -> Router {
         )
         .route("/api/files/download/{id}", get(handle_file_download))
         .route("/api/hotspot/start", post(handle_hotspot_start))
+        .route("/api/hotspot/connected", post(handle_hotspot_connected))
         .route("/api/hotspot/stop", post(handle_hotspot_stop))
         .route("/api/local/queue-send", post(handle_local_queue_send))
         .route("/ws", get(handle_ws_upgrade))
@@ -480,11 +560,23 @@ async fn handle_file_upload(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     drop(writer);
 
+    let elapsed = start.elapsed().as_secs_f64();
     let route = match addr.ip() {
+        IpAddr::V4(v4) if v4.octets()[0] == 192 && v4.octets()[1] == 168 && v4.octets()[2] == 137 => {
+            "TurboHotspot"
+        }
         IpAddr::V4(v4) if is_tailscale_ip(v4) => "Tailscale",
         _ => "LAN",
     };
-    append_transfer_log("RX", &saved_name, total_bytes, start.elapsed().as_secs_f64(), route);
+    append_transfer_log("RX", &saved_name, total_bytes, elapsed, route);
+    if route == "TurboHotspot" || total_bytes > TURBO_THRESHOLD_BYTES {
+        let mb = total_bytes as f64 / (1024.0 * 1024.0);
+        let spd = if elapsed > 0.001 { mb / elapsed } else { 0.0 };
+        log_hotspot(&format!(
+            "Upload completed: '{}' ({:.1} MB) via {} at {:.1} MB/s (peer={})",
+            saved_name, mb, route, spd, addr
+        ));
+    }
 
     // Preserve original file timestamp (EXIF & binary content remain 100% untouched)
     if let Some(ms) = modified_ms {
@@ -523,10 +615,22 @@ async fn handle_file_download(
         .map_err(|_| StatusCode::NOT_FOUND)?;
 
     let route = match addr.ip() {
+        IpAddr::V4(v4) if v4.octets()[0] == 192 && v4.octets()[1] == 168 && v4.octets()[2] == 137 => {
+            "TurboHotspot"
+        }
         IpAddr::V4(v4) if is_tailscale_ip(v4) => "Tailscale",
         _ => "LAN",
     };
     append_transfer_log("TX_START", &pending.name, pending.size, 0.0, route);
+    if route == "TurboHotspot" || pending.size > TURBO_THRESHOLD_BYTES {
+        log_hotspot(&format!(
+            "Download started: '{}' ({:.1} MB) via {} (peer={})",
+            pending.name,
+            pending.size as f64 / (1024.0 * 1024.0),
+            route,
+            addr
+        ));
+    }
 
     // Stream file in 1 MB chunks using BufReader + ReaderStream (no compression, minimal syscalls)
     let reader = BufReader::with_capacity(STREAM_CHUNK_SIZE, file);
@@ -549,6 +653,13 @@ struct HotspotApiResponse {
     #[serde(rename = "hostIp")]
     host_ip: Option<String>,
     port: u16,
+    band: Option<String>,
+}
+
+#[derive(Serialize)]
+struct HotspotConnectedResponse {
+    ok: bool,
+    offers: Vec<TurboOfferItem>,
 }
 
 async fn handle_hotspot_start(
@@ -560,12 +671,14 @@ async fn handle_hotspot_start(
     }
     let enabled = state.config.lock().unwrap().auto_hotspot;
     if !enabled {
+        log_hotspot("POST /api/hotspot/start ignored: auto_hotspot disabled in PC settings.");
         return Ok(Json(HotspotApiResponse {
             active: false,
             ssid: None,
             password: None,
             host_ip: None,
             port: crate::config::HTTP_PORT,
+            band: None,
         }));
     }
     let info = tokio::task::spawn_blocking(start_turbo_hotspot)
@@ -573,21 +686,59 @@ async fn handle_hotspot_start(
         .ok()
         .flatten();
     match info {
-        Some(hs) => Ok(Json(HotspotApiResponse {
-            active: true,
-            ssid: Some(hs.ssid),
-            password: Some(hs.password),
-            host_ip: Some(hs.host_ip),
-            port: hs.port,
-        })),
+        Some(hs) => {
+            // Spawn 25s safety watchdog in case phone fails to connect to the hotspot
+            let st_watch = state.clone();
+            tokio::spawn(async move {
+                if tokio::time::timeout(
+                    std::time::Duration::from_secs(25),
+                    st_watch.turbo_notify.notified(),
+                )
+                .await
+                .is_err()
+                {
+                    log_hotspot("Upload hotspot watchdog (25s): phone did not connect, stopping hotspot.");
+                    stop_turbo_hotspot("25s upload handshake timeout");
+                }
+            });
+            Ok(Json(HotspotApiResponse {
+                active: true,
+                ssid: Some(hs.ssid),
+                password: Some(hs.password),
+                host_ip: Some(hs.host_ip),
+                port: hs.port,
+                band: Some(hs.band),
+            }))
+        }
         None => Ok(Json(HotspotApiResponse {
             active: false,
             ssid: None,
             password: None,
             host_ip: None,
             port: crate::config::HTTP_PORT,
+            band: None,
         })),
     }
+}
+
+async fn handle_hotspot_connected(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<SharedState>>,
+    headers: HeaderMap,
+) -> Result<Json<HotspotConnectedResponse>, StatusCode> {
+    if !check_auth_header(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    log_hotspot(&format!(
+        "POST /api/hotspot/connected received from phone ({})!",
+        addr
+    ));
+    let offers = {
+        let mut po = state.pending_turbo_offers.lock().unwrap();
+        std::mem::take(&mut *po)
+    };
+    state.turbo_notify.notify_waiters();
+    Ok(Json(HotspotConnectedResponse { ok: true, offers }))
 }
 
 async fn handle_hotspot_stop(
@@ -597,7 +748,7 @@ async fn handle_hotspot_stop(
     if !check_auth_header(&headers, &state) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    stop_turbo_hotspot();
+    stop_turbo_hotspot("POST /api/hotspot/stop from phone");
     Ok(StatusCode::OK)
 }
 
@@ -620,7 +771,7 @@ async fn handle_local_queue_send(
         return Err(StatusCode::UNAUTHORIZED);
     }
     let paths: Vec<PathBuf> = req.paths.into_iter().map(PathBuf::from).collect();
-    let _ = state.queue_files_for_phone(paths);
+    tokio::spawn(state.dispatch_outgoing_files(paths));
     Ok(StatusCode::OK)
 }
 
@@ -689,6 +840,7 @@ async fn handle_ws_connection(
                     size: f.size,
                     modified_ms: f.modified_ms,
                     turbo_host: None,
+                    turbo_band: None,
                 })
                 .ok()
             })
@@ -726,10 +878,18 @@ async fn handle_ws_connection(
                             }
                         }
                     }
-                    WsEvent::TurboDone => {
-                        stop_turbo_hotspot();
+                    WsEvent::TurboHotspotConnected => {
+                        log_hotspot("WS TURBO_HOTSPOT_CONNECTED received from phone!");
+                        state.turbo_notify.notify_waiters();
                     }
-                    WsEvent::FileReceived { .. } | WsEvent::FileError { .. } => {}
+                    WsEvent::TurboDone => {
+                        stop_turbo_hotspot("WS turbo_done from phone");
+                    }
+                    WsEvent::FileReceived { .. } | WsEvent::FileError { .. } => {
+                        if state.outgoing_files.lock().unwrap().is_empty() {
+                            stop_turbo_hotspot("outgoing queue completed");
+                        }
+                    }
                     WsEvent::Ping => {
                         if let Ok(pong) = serde_json::to_string(&WsEvent::Pong) {
                             let _ = state.ws_tx.send(pong);
