@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">QuickDrop</string>
+    <string name="accessibility_service_label">QuickDrop — Авто-буфер</string>
+    <string name="accessibility_service_description">Мгновенно отправляет скопированный текст, ссылки и изображения с телефона на ваш ПК в фоне.</string>
+</resources>

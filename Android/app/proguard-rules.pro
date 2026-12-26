@@ -1,0 +1,3 @@
+-keep class com.quickdrop.app.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**

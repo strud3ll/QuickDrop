@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="oneUiGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="subtleHighlight" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Samsung One UI Squircle Background -->
+  <path d="M 256,16 C 412,16 496,100 496,256 C 496,412 412,496 256,496 C 100,496 16,412 16,256 C 16,100 100,16 256,16 Z" fill="url(#oneUiGrad)"/>
+  <path d="M 256,16 C 412,16 496,100 496,256 C 496,412 412,496 256,496 C 100,496 16,412 16,256 C 16,100 100,16 256,16 Z" fill="url(#subtleHighlight)"/>
+
+  <!-- Minimalist One UI Bidirectional Transfer Symbol -->
+  <g fill="none" stroke="#FFFFFF" stroke-width="34" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Top streamlined arrow pointing right -->
+    <path d="M 142,202 L 358,202"/>
+    <path d="M 296,140 L 364,202 L 296,264"/>
+
+    <!-- Bottom streamlined arrow pointing left -->
+    <path d="M 370,310 L 154,310"/>
+    <path d="M 216,248 L 148,310 L 216,372"/>
+  </g>
+</svg>

@@ -1,0 +1,15 @@
+token.json
+credentials.json
+*.jks
+*.keystore
+*.log
+target/
+PC/target/
+build/
+Android/app/build/
+Android/.gradle/
+Android/local.properties
+QuickDrop.exe
+PC/QuickDrop.exe
+QuickDrop.apk
+Android/QuickDrop.apk
