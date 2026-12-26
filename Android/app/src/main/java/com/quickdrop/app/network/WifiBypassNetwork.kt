@@ -5,7 +5,10 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.WifiNetworkSpecifier
 import android.system.ErrnoException
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import java.io.IOException
@@ -14,6 +17,16 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
+import kotlin.coroutines.resume
+
+data class TurboHotspotSession(
+    val network: Network,
+    val hostIp: String,
+    val port: Int,
+    private val onRelease: () -> Unit
+) {
+    fun release() = onRelease()
+}
 
 private const val TCP_BUFFER_SIZE = 4 * 1024 * 1024 // 4 MB SO_SNDBUF / SO_RCVBUF
 
@@ -168,5 +181,71 @@ class WifiBypassNetwork(context: Context) {
             })
         }
         return builder.build()
+    }
+
+    fun createHttpClientForNetwork(network: Network, longTransfer: Boolean = true): OkHttpClient {
+        return OkHttpClient.Builder()
+            .connectTimeout(5000L, TimeUnit.MILLISECONDS)
+            .readTimeout(if (longTransfer) 0 else 15, TimeUnit.SECONDS)
+            .writeTimeout(if (longTransfer) 0 else 15, TimeUnit.SECONDS)
+            .socketFactory(HighSpeedSocketFactory(network))
+            .build()
+    }
+
+    /**
+     * Connects directly to the PC's 5 GHz Mobile Hotspot via `WifiNetworkSpecifier` without
+     * using mobile data. Returns `null` silently on timeout or failure so caller falls back to Wi-Fi.
+     */
+    suspend fun connectToTurboHotspot(
+        ssid: String,
+        password: String,
+        hostIp: String,
+        port: Int,
+        timeoutMs: Long = 15000L
+    ): TurboHotspotSession? {
+        return withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine { cont ->
+                val specifier = WifiNetworkSpecifier.Builder()
+                    .setSsid(ssid)
+                    .setWpa2Passphrase(password)
+                    .build()
+
+                val request = NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .setNetworkSpecifier(specifier)
+                    .build()
+
+                val callback = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        if (cont.isActive) {
+                            cont.resume(
+                                TurboHotspotSession(
+                                    network = network,
+                                    hostIp = hostIp,
+                                    port = port,
+                                    onRelease = { runCatching { cm.unregisterNetworkCallback(this) } }
+                                )
+                            )
+                        }
+                    }
+
+                    override fun onUnavailable() {
+                        runCatching { cm.unregisterNetworkCallback(this) }
+                        if (cont.isActive) cont.resume(null)
+                    }
+                }
+
+                cont.invokeOnCancellation {
+                    runCatching { cm.unregisterNetworkCallback(callback) }
+                }
+
+                try {
+                    cm.requestNetwork(request, callback)
+                } catch (_: Throwable) {
+                    if (cont.isActive) cont.resume(null)
+                }
+            }
+        }
     }
 }

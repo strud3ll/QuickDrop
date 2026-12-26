@@ -16,7 +16,9 @@ import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.Request
 import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
+import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
@@ -42,6 +44,7 @@ data class DownloadedFile(
 
 object FileTransferManager {
     private const val CHUNK_SIZE = 1024 * 1024 // 1 MB raw streaming buffer
+    const val TURBO_THRESHOLD_BYTES = 100L * 1024L * 1024L // 100 MB
     private const val UI_THROTTLE_NS = 350_000_000L // Update UI at most ~3 times/sec
     private val ruLocale = Locale.forLanguageTag("ru")
 
@@ -104,16 +107,57 @@ object FileTransferManager {
             val pc = PcDiscovery.resolvePairedPc(context, wifiBypass, paired)
                 ?: error("ПК «${paired.pcName}» не найден в Wi-Fi или Tailscale.")
 
-            val route = if (pc.viaTailscale) "Tailscale" else "LAN"
-            val client = wifiBypass.createHttpClient(
+            val baseClient = wifiBypass.createHttpClient(
                 useWifiBypass = !pc.viaTailscale,
                 longTransfer = true,
                 connectTimeoutMs = if (pc.viaTailscale) 4000L else 1500L
             )
-            var sentCount = 0
 
+            // Check total queue size: if > 100 MB and Auto-Hotspot enabled, activate 5 GHz Turbo-Hotspot
+            val metas = uris.map { queryFileMeta(context, it) }
+            val totalQueueBytes = metas.sumOf { if (it.second > 0) it.second else 0L }
+
+            var turboSession: TurboHotspotSession? = null
+            var hotspotStartedOnPc = false
+            if (prefs.autoHotspot && !pc.viaTailscale && totalQueueBytes > TURBO_THRESHOLD_BYTES) {
+                runCatching {
+                    val startReq = Request.Builder()
+                        .url("http://${pc.host}:${pc.port}/api/hotspot/start")
+                        .header("X-QuickDrop-Token", paired.authToken)
+                        .post("".toRequestBody(null))
+                        .build()
+                    baseClient.newCall(startReq).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val json = JSONObject(resp.body?.string() ?: "{}")
+                            if (json.optBoolean("active", false)) {
+                                hotspotStartedOnPc = true
+                                val ssid = json.optString("ssid")
+                                val pass = json.optString("password")
+                                val hostIp = json.optString("hostIp", "192.168.137.1")
+                                val port = json.optInt("port", pc.port)
+                                if (ssid.isNotBlank() && pass.isNotBlank()) {
+                                    turboSession = wifiBypass.connectToTurboHotspot(ssid, pass, hostIp, port)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            val activeHost = turboSession?.hostIp ?: pc.host
+            val activePort = turboSession?.port ?: pc.port
+            val route = when {
+                turboSession != null -> "Турбо 5 ГГц"
+                pc.viaTailscale -> "Tailscale"
+                else -> "LAN"
+            }
+            val client = turboSession?.let { wifiBypass.createHttpClientForNetwork(it.network, longTransfer = true) }
+                ?: baseClient
+
+            var sentCount = 0
+            try {
             uris.forEachIndexed { index, uri ->
-                val (name, size, modifiedMs) = queryFileMeta(context, uri)
+                val (name, size, modifiedMs) = metas[index]
                 val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
                 val encodedName = URLEncoder.encode(name, "UTF-8").replace("+", "%20")
 
@@ -174,7 +218,7 @@ object FileTransferManager {
                 }
 
                 val req = Request.Builder()
-                    .url("http://${pc.host}:${pc.port}/api/files/upload")
+                    .url("http://$activeHost:$activePort/api/files/upload")
                     .header("X-QuickDrop-Token", paired.authToken)
                     .header("X-File-Name", encodedName)
                     .header("X-File-Modified", modifiedMs.toString())
@@ -204,6 +248,19 @@ object FileTransferManager {
                     )
                 )
             }
+            } finally {
+                turboSession?.release()
+                if (hotspotStartedOnPc) {
+                    runCatching {
+                        val stopReq = Request.Builder()
+                            .url("http://${pc.host}:${pc.port}/api/hotspot/stop")
+                            .header("X-QuickDrop-Token", paired.authToken)
+                            .post("".toRequestBody(null))
+                            .build()
+                        baseClient.newCall(stopReq).execute().close()
+                    }
+                }
+            }
             sentCount
         }
     }
@@ -218,17 +275,25 @@ object FileTransferManager {
         pc: DiscoveredPc,
         token: String,
         fileId: String,
-        fileName: String
+        fileName: String,
+        turboSession: TurboHotspotSession? = null
     ): Result<DownloadedFile> = withContext(Dispatchers.IO) {
         runCatching {
-            val route = if (pc.viaTailscale) "Tailscale" else "LAN"
-            val client = wifiBypass.createHttpClient(
-                useWifiBypass = !pc.viaTailscale,
-                longTransfer = true,
-                connectTimeoutMs = if (pc.viaTailscale) 4000L else 1500L
-            )
+            val activeHost = turboSession?.hostIp ?: pc.host
+            val activePort = turboSession?.port ?: pc.port
+            val route = when {
+                turboSession != null -> "Турбо 5 ГГц"
+                pc.viaTailscale -> "Tailscale"
+                else -> "LAN"
+            }
+            val client = turboSession?.let { wifiBypass.createHttpClientForNetwork(it.network, longTransfer = true) }
+                ?: wifiBypass.createHttpClient(
+                    useWifiBypass = !pc.viaTailscale,
+                    longTransfer = true,
+                    connectTimeoutMs = if (pc.viaTailscale) 4000L else 1500L
+                )
             val req = Request.Builder()
-                .url("http://${pc.host}:${pc.port}/api/files/download/$fileId")
+                .url("http://$activeHost:$activePort/api/files/download/$fileId")
                 .header("X-QuickDrop-Token", token)
                 .header("Accept-Encoding", "identity")
                 .get()

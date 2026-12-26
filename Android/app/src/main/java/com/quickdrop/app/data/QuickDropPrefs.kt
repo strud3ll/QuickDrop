@@ -97,6 +97,10 @@ class QuickDropPrefs(context: Context) {
         get() = prefs.getBoolean("auto_clipboard", true)
         set(value) = prefs.edit().putBoolean("auto_clipboard", value).apply()
 
+    var autoHotspot: Boolean
+        get() = prefs.getBoolean("auto_hotspot", true)
+        set(value) = prefs.edit().putBoolean("auto_hotspot", value).apply()
+
     var vpnHintDismissed: Boolean
         get() = prefs.getBoolean("vpn_hint_dismissed", false)
         set(value) = prefs.edit().putBoolean("vpn_hint_dismissed", value).apply()

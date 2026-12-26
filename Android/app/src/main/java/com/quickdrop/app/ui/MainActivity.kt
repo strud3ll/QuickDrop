@@ -191,6 +191,7 @@ fun QuickDropMainScreen() {
 
     var pairedPc by remember { mutableStateOf<PairedPc?>(prefs.getPairedPc()) }
     var autoClipboard by remember { mutableStateOf(prefs.autoClipboard) }
+    var autoHotspot by remember { mutableStateOf(prefs.autoHotspot) }
     var isPaused by remember { mutableStateOf(prefs.isSyncPaused) }
     var vpnHintDismissed by remember { mutableStateOf(prefs.vpnHintDismissed) }
     var vpnActive by remember { mutableStateOf(wifiBypass.isThirdPartyVpnActive()) }
@@ -644,6 +645,29 @@ fun QuickDropMainScreen() {
                                 onCheckedChange = {
                                     autoClipboard = it
                                     prefs.autoClipboard = it
+                                }
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Rounded.Wifi, contentDescription = null, tint = QuickDropCyan)
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Авто-хотспот для файлов > 100 МБ", fontWeight = FontWeight.Medium)
+                                Text(
+                                    text = "Прямой канал 5 ГГц с ПК для тяжёлых файлов",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = autoHotspot,
+                                onCheckedChange = {
+                                    autoHotspot = it
+                                    prefs.autoHotspot = it
                                 }
                             )
                         }

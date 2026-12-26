@@ -16,18 +16,37 @@ pub struct TrustedDevice {
     pub paired_at_ms: u64,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_hotkey_mods() -> u32 {
+    0x0002 | 0x0001 // MOD_CONTROL | MOD_ALT
+}
+
+fn default_hotkey_vk() -> u32 {
+    0x51 // 'Q'
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub device_id: String,
     pub device_name: String,
     pub local_secret: String,
     pub auto_clipboard: bool,
+    #[serde(default = "default_true")]
+    pub auto_hotspot: bool,
+    #[serde(default = "default_hotkey_mods")]
+    pub hotkey_modifiers: u32,
+    #[serde(default = "default_hotkey_vk")]
+    pub hotkey_vk: u32,
     pub trusted_devices: Vec<TrustedDevice>,
 }
 
 impl AppConfig {
     pub fn config_dir() -> PathBuf {
-        let base = std::env::var("APPDATA")
+        let base = std::env::var("LOCALAPPDATA")
+            .or_else(|_| std::env::var("APPDATA"))
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
         base.join("QuickDrop")
@@ -35,6 +54,12 @@ impl AppConfig {
 
     pub fn config_path() -> PathBuf {
         Self::config_dir().join("config.json")
+    }
+
+    fn legacy_config_path() -> Option<PathBuf> {
+        std::env::var("APPDATA")
+            .ok()
+            .map(|p| PathBuf::from(p).join("QuickDrop").join("config.json"))
     }
 
     pub fn downloads_dir() -> PathBuf {
@@ -53,6 +78,17 @@ impl AppConfig {
                 return cfg;
             }
         }
+        // Seamless migration from legacy %APPDATA%\QuickDrop\config.json
+        if let Some(legacy) = Self::legacy_config_path() {
+            if legacy != path {
+                if let Ok(content) = fs::read_to_string(&legacy) {
+                    if let Ok(cfg) = serde_json::from_str::<AppConfig>(&content) {
+                        cfg.save();
+                        return cfg;
+                    }
+                }
+            }
+        }
 
         let host_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-PC".to_string());
         let mut rng = rand::thread_rng();
@@ -63,6 +99,9 @@ impl AppConfig {
             device_name: host_name,
             local_secret: hex::encode(secret_bytes),
             auto_clipboard: true,
+            auto_hotspot: true,
+            hotkey_modifiers: default_hotkey_mods(),
+            hotkey_vk: default_hotkey_vk(),
             trusted_devices: Vec::new(),
         };
         cfg.save();

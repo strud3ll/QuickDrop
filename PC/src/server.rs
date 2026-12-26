@@ -1,5 +1,6 @@
 use crate::clipboard::{write_windows_clipboard_png, write_windows_clipboard_text, ClipboardGuard};
 use crate::config::{generate_pin, AppConfig};
+use crate::hotspot::{start_turbo_hotspot, stop_turbo_hotspot, TURBO_THRESHOLD_BYTES};
 use crate::network::{collect_network_info, is_tailscale_ip};
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -74,7 +75,19 @@ pub enum WsEvent {
         name: String,
         size: u64,
         modified_ms: u64,
+        #[serde(default)]
+        turbo_host: Option<String>,
     },
+    #[serde(rename = "TURBO_HOTSPOT_READY")]
+    TurboHotspotReady {
+        ssid: String,
+        password: String,
+        #[serde(rename = "hostIp")]
+        host_ip: String,
+        port: u16,
+    },
+    #[serde(rename = "turbo_done")]
+    TurboDone,
     #[serde(rename = "file_received")]
     FileReceived {
         id: String,
@@ -139,8 +152,10 @@ impl SharedState {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let connected = self.is_phone_connected();
+        let auto_hotspot = self.config.lock().unwrap().auto_hotspot;
 
-        let mut names = Vec::new();
+        let mut total_size: u64 = 0;
+        let mut prepared = Vec::new();
         for path in flat_files {
             let Ok(meta) = std::fs::metadata(&path) else {
                 continue;
@@ -153,6 +168,7 @@ impl SharedState {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "file".to_string());
             let size = meta.len();
+            total_size += size;
             let modified_ms = meta
                 .modified()
                 .ok()
@@ -160,15 +176,42 @@ impl SharedState {
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
             let id = Uuid::new_v4().to_string();
-
-            let pending = PendingOutgoingFile {
-                id: id.clone(),
+            prepared.push(PendingOutgoingFile {
+                id,
                 path,
-                name: name.clone(),
+                name,
                 size,
                 modified_ms,
                 queued_at_ms: now_ms,
-            };
+            });
+        }
+
+        // If total queue > 100 MB and auto_hotspot is enabled, start 5 GHz Turbo-Hotspot first
+        let turbo_host = if connected && auto_hotspot && total_size > TURBO_THRESHOLD_BYTES {
+            if let Some(hs) = start_turbo_hotspot() {
+                let evt = WsEvent::TurboHotspotReady {
+                    ssid: hs.ssid,
+                    password: hs.password,
+                    host_ip: hs.host_ip.clone(),
+                    port: hs.port,
+                };
+                if let Ok(json) = serde_json::to_string(&evt) {
+                    let _ = self.ws_tx.send(json);
+                }
+                Some(hs.host_ip)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut names = Vec::new();
+        for pending in prepared {
+            let id = pending.id.clone();
+            let name = pending.name.clone();
+            let size = pending.size;
+            let modified_ms = pending.modified_ms;
             if let Ok(mut map) = self.outgoing_files.lock() {
                 map.insert(id.clone(), pending);
             }
@@ -179,6 +222,7 @@ impl SharedState {
                     name: name.clone(),
                     size,
                     modified_ms,
+                    turbo_host: turbo_host.clone(),
                 };
                 if let Ok(json) = serde_json::to_string(&evt) {
                     let _ = self.ws_tx.send(json);
@@ -211,6 +255,8 @@ pub fn build_router(state: Arc<SharedState>) -> Router {
             post(handle_file_upload).layer(DefaultBodyLimit::disable()),
         )
         .route("/api/files/download/{id}", get(handle_file_download))
+        .route("/api/hotspot/start", post(handle_hotspot_start))
+        .route("/api/hotspot/stop", post(handle_hotspot_stop))
         .route("/api/local/queue-send", post(handle_local_queue_send))
         .route("/ws", get(handle_ws_upgrade))
         .with_state(state)
@@ -495,6 +541,66 @@ async fn handle_file_download(
     Ok((resp_headers, body))
 }
 
+#[derive(Serialize)]
+struct HotspotApiResponse {
+    active: bool,
+    ssid: Option<String>,
+    password: Option<String>,
+    #[serde(rename = "hostIp")]
+    host_ip: Option<String>,
+    port: u16,
+}
+
+async fn handle_hotspot_start(
+    State(state): State<Arc<SharedState>>,
+    headers: HeaderMap,
+) -> Result<Json<HotspotApiResponse>, StatusCode> {
+    if !check_auth_header(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let enabled = state.config.lock().unwrap().auto_hotspot;
+    if !enabled {
+        return Ok(Json(HotspotApiResponse {
+            active: false,
+            ssid: None,
+            password: None,
+            host_ip: None,
+            port: crate::config::HTTP_PORT,
+        }));
+    }
+    let info = tokio::task::spawn_blocking(start_turbo_hotspot)
+        .await
+        .ok()
+        .flatten();
+    match info {
+        Some(hs) => Ok(Json(HotspotApiResponse {
+            active: true,
+            ssid: Some(hs.ssid),
+            password: Some(hs.password),
+            host_ip: Some(hs.host_ip),
+            port: hs.port,
+        })),
+        None => Ok(Json(HotspotApiResponse {
+            active: false,
+            ssid: None,
+            password: None,
+            host_ip: None,
+            port: crate::config::HTTP_PORT,
+        })),
+    }
+}
+
+async fn handle_hotspot_stop(
+    State(state): State<Arc<SharedState>>,
+    headers: HeaderMap,
+) -> Result<StatusCode, StatusCode> {
+    if !check_auth_header(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    stop_turbo_hotspot();
+    Ok(StatusCode::OK)
+}
+
 #[derive(Deserialize)]
 struct LocalQueueRequest {
     secret: String,
@@ -582,6 +688,7 @@ async fn handle_ws_connection(
                     name: f.name.clone(),
                     size: f.size,
                     modified_ms: f.modified_ms,
+                    turbo_host: None,
                 })
                 .ok()
             })
@@ -618,6 +725,9 @@ async fn handle_ws_connection(
                                 write_windows_clipboard_png(&bytes, &state.clipboard_guard);
                             }
                         }
+                    }
+                    WsEvent::TurboDone => {
+                        stop_turbo_hotspot();
                     }
                     WsEvent::FileReceived { .. } | WsEvent::FileError { .. } => {}
                     WsEvent::Ping => {

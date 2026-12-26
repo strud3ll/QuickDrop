@@ -2,8 +2,10 @@
 
 mod clipboard;
 mod config;
+mod hotspot;
 mod network;
 mod server;
+mod settings_ui;
 mod updater;
 mod win_integration;
 
@@ -28,10 +30,15 @@ use win_integration::{
 };
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, PostQuitMessage, PostThreadMessageW, TranslateMessage, MSG,
-    WM_APP,
+    WM_APP, WM_HOTKEY,
 };
+
+const HOTKEY_SEND_ID: i32 = 1;
 
 const EMBEDDED_ICON_PNG: &[u8] = include_bytes!("../assets/icon_64.png");
 
@@ -274,6 +281,7 @@ fn main() {
     let item_auto_clip = CheckMenuItem::new("Авто-буфер", true, auto_clip, None);
     let item_autostart =
         CheckMenuItem::new("Запускать с Windows", true, is_autostart_enabled(), None);
+    let item_settings = MenuItem::new("Настройки...", true, None);
     let item_show_pin = MenuItem::new("Показать PIN для привязки", true, None);
     let item_check_update = MenuItem::new(
         format!("Проверить обновления (v{})", updater::CURRENT_VERSION),
@@ -289,6 +297,7 @@ fn main() {
     let _ = tray_menu.append(&PredefinedMenuItem::separator());
     let _ = tray_menu.append(&item_auto_clip);
     let _ = tray_menu.append(&item_autostart);
+    let _ = tray_menu.append(&item_settings);
     let _ = tray_menu.append(&item_show_pin);
     let _ = tray_menu.append(&item_check_update);
     let _ = tray_menu.append(&PredefinedMenuItem::separator());
@@ -334,14 +343,41 @@ fn main() {
     let id_send = item_send_file.id().clone();
     let id_clip = item_auto_clip.id().clone();
     let id_auto = item_autostart.id().clone();
+    let id_settings = item_settings.id().clone();
     let id_pin = item_show_pin.id().clone();
     let id_update = item_check_update.id().clone();
     let id_exit = item_exit.id().clone();
 
-    // Native Win32 message loop for tray icon (blocks with 0% CPU until event)
+    let register_configured_hotkey = |st: &SharedState| unsafe {
+        UnregisterHotKey(null_mut(), HOTKEY_SEND_ID);
+        let (mods, vk) = {
+            let cfg = st.config.lock().unwrap();
+            (cfg.hotkey_modifiers, cfg.hotkey_vk)
+        };
+        if vk != 0 && mods != 0 {
+            RegisterHotKey(null_mut(), HOTKEY_SEND_ID, mods | MOD_NOREPEAT, vk);
+        }
+    };
+    register_configured_hotkey(&state);
+
+    // Native Win32 message loop for tray icon + global hotkey (blocks with 0% CPU until event)
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.message == WM_HOTKEY && msg.wParam == HOTKEY_SEND_ID as usize {
+                let st_hk = state.clone();
+                std::thread::spawn(move || {
+                    let paths = hotspot::get_selected_explorer_paths();
+                    if !paths.is_empty() {
+                        let _ = st_hk.queue_files_for_phone(paths);
+                    }
+                });
+                continue;
+            }
+            if msg.message == settings_ui::WM_HOTKEY_RELOAD {
+                register_configured_hotkey(&state);
+                continue;
+            }
             if msg.message == WM_STATUS_UPDATE {
                 while let Ok(new_status) = status_rx.try_recv() {
                     let label = new_status.label();
@@ -372,6 +408,8 @@ fn main() {
                     } else if event.id == id_auto {
                         let checked = item_autostart.is_checked();
                         set_autostart(checked);
+                    } else if event.id == id_settings {
+                        settings_ui::open_settings_window(state.clone(), main_thread_id);
                     } else if event.id == id_pin {
                         let pin = state.rotate_pin();
                         let name = state.config.lock().unwrap().device_name.clone();

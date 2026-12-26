@@ -30,6 +30,7 @@ import com.quickdrop.app.network.DiscoveredPc
 import com.quickdrop.app.network.DownloadedFile
 import com.quickdrop.app.network.FileTransferManager
 import com.quickdrop.app.network.PcDiscovery
+import com.quickdrop.app.network.TurboHotspotSession
 import com.quickdrop.app.network.WifiBypassNetwork
 import com.quickdrop.app.ui.MainActivity
 import java.io.ByteArrayOutputStream
@@ -136,6 +137,9 @@ class QuickDropService : Service() {
 
     @Volatile
     private var activePc: DiscoveredPc? = null
+
+    @Volatile
+    private var activeTurboSession: TurboHotspotSession? = null
 
     private var connectionLoopJob: Job? = null
     private var screenshotObserver: ContentObserver? = null
@@ -399,35 +403,68 @@ class QuickDropService : Service() {
                 }
             }
 
+            "TURBO_HOTSPOT_READY" -> {
+                if (!prefs.autoHotspot) return
+                val ssid = json.optString("ssid")
+                val password = json.optString("password")
+                val hostIp = json.optString("hostIp", "192.168.137.1")
+                val port = json.optInt("port", pc.port)
+                if (ssid.isBlank() || password.isBlank()) return
+                scope.launch {
+                    activeTurboSession?.release()
+                    activeTurboSession = wifiBypass.connectToTurboHotspot(ssid, password, hostIp, port)
+                }
+            }
+
             "file_offer" -> {
                 val id = json.optString("id")
                 val name = json.optString("name", "file")
+                val hasTurbo = !json.isNull("turbo_host") && json.optString("turbo_host").isNotBlank()
                 if (id.isBlank()) return
                 scope.launch {
-                    val res = FileTransferManager.downloadFileFromPc(
-                        context = this@QuickDropService,
-                        wifiBypass = wifiBypass,
-                        pc = pc,
-                        token = token,
-                        fileId = id,
-                        fileName = name
-                    )
-                    res.onSuccess { downloaded ->
-                        notifyFileReceived(downloaded)
-                        val ack = JSONObject().apply {
-                            put("type", "file_received")
-                            put("id", id)
-                            put("name", downloaded.fileName)
-                        }.toString()
-                        sendWsMessage(ack)
-                    }.onFailure { err ->
-                        val reason = err.message ?: "Ошибка сохранения"
-                        val errEvt = JSONObject().apply {
-                            put("type", "file_error")
-                            put("name", name)
-                            put("error", reason)
-                        }.toString()
-                        sendWsMessage(errEvt)
+                    if (hasTurbo && prefs.autoHotspot && activeTurboSession == null) {
+                        // Brief wait for TURBO_HOTSPOT_READY connection to finish
+                        repeat(20) {
+                            if (activeTurboSession != null) return@repeat
+                            delay(250)
+                        }
+                    }
+                    val session = if (hasTurbo) activeTurboSession else null
+                    try {
+                        val res = FileTransferManager.downloadFileFromPc(
+                            context = this@QuickDropService,
+                            wifiBypass = wifiBypass,
+                            pc = pc,
+                            token = token,
+                            fileId = id,
+                            fileName = name,
+                            turboSession = session
+                        )
+                        res.onSuccess { downloaded ->
+                            notifyFileReceived(downloaded)
+                            val ack = JSONObject().apply {
+                                put("type", "file_received")
+                                put("id", id)
+                                put("name", downloaded.fileName)
+                            }.toString()
+                            sendWsMessage(ack)
+                        }.onFailure { err ->
+                            val reason = err.message ?: "Ошибка сохранения"
+                            val errEvt = JSONObject().apply {
+                                put("type", "file_error")
+                                put("name", name)
+                                put("error", reason)
+                            }.toString()
+                            sendWsMessage(errEvt)
+                        }
+                    } finally {
+                        if (session != null) {
+                            session.release()
+                            if (activeTurboSession === session) {
+                                activeTurboSession = null
+                            }
+                            sendWsMessage(JSONObject().put("type", "turbo_done").toString())
+                        }
                     }
                 }
             }
