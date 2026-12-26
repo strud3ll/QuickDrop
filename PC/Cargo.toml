@@ -1,6 +1,6 @@
 [package]
 name = "quickdrop"
-version = "1.0.10"
+version = "1.0.11"
 edition = "2021"
 description = "QuickDrop — Ultra-lightweight lossless file transfer and bidirectional clipboard sync for Windows 11 & Samsung One UI"
 

@@ -1485,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "quickdrop"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "axum",
  "base64 0.22.1",

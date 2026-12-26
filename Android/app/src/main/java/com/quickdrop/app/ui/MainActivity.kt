@@ -1072,7 +1072,10 @@ private fun HistoryCard(item: HistoryItem) {
                 Icon(icon, contentDescription = null, tint = QuickDropBlue, modifier = Modifier.size(20.dp))
             }
             Spacer(Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
                 Text(
                     text = item.title,
                     fontWeight = FontWeight.Medium,
@@ -1082,10 +1085,16 @@ private fun HistoryCard(item: HistoryItem) {
                 Text(
                     text = item.subtitle,
                     fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                if (!item.speedRoute.isNullOrBlank()) {
+                    Text(
+                        text = item.speedRoute,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = QuickDropCyan
+                    )
+                }
             }
             Spacer(Modifier.width(8.dp))
             Text(

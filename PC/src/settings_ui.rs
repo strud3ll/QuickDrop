@@ -8,16 +8,15 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_ESCAPE, VK_LWIN,
-    VK_MENU, VK_RWIN, VK_SHIFT,
+    GetKeyState, SetFocus, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_ESCAPE,
+    VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    PostQuitMessage, PostThreadMessageW, RegisterClassW, SendMessageW, SetFocus,
-    SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
-    BS_GROUPBOX, BS_PUSHBUTTON, CW_USEDEFAULT, MSG, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_KEYDOWN, WM_SETFONT, WM_SYSKEYDOWN, WNDCLASSW, WS_CAPTION, WS_CHILD,
-    WS_SYSMENU, WS_VISIBLE,
+    PostQuitMessage, PostThreadMessageW, RegisterClassW, SendMessageW, SetWindowTextW, ShowWindow,
+    TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_GROUPBOX, BS_PUSHBUTTON,
+    CW_USEDEFAULT, MSG, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_SETFONT,
+    WM_SYSKEYDOWN, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_SYSMENU, WS_VISIBLE,
 };
 
 pub const WM_HOTKEY_RELOAD: u32 = WM_APP + 3;
@@ -66,6 +65,8 @@ struct SettingsWindowContext {
     chk_hotspot: HWND,
     capturing: bool,
 }
+
+unsafe impl Send for SettingsWindowContext {}
 
 static SETTINGS_CTX: Mutex<Option<SettingsWindowContext>> = Mutex::new(None);
 static SETTINGS_OPEN: Mutex<bool> = Mutex::new(false);

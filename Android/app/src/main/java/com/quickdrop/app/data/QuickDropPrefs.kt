@@ -20,9 +20,10 @@ data class PairedPc(
 
 data class HistoryItem(
     val id: String = UUID.randomUUID().toString(),
-    val kind: String, // "file_up", "file_down", "clip_up", "clip_down"
+    val kind: String, // "file_up", "file_down"
     val title: String,
     val subtitle: String,
+    val speedRoute: String? = null,
     val timestampMs: Long = System.currentTimeMillis()
 )
 
@@ -152,27 +153,37 @@ class QuickDropPrefs(context: Context) {
     fun getHistory(): List<HistoryItem> {
         val raw = prefs.getString("history_json", null) ?: return emptyList()
         val mbRegex = Regex("""(\d+[.,]\d+\s*МБ)""")
+        val speedRouteRegex = Regex("""(\d+[.,]\d+\s*МБ/с)\s*\(([^)]+)\)""")
         return runCatching {
             val arr = JSONArray(raw)
             (0 until arr.length()).map { i ->
                 val o = arr.getJSONObject(i)
                 val kind = o.optString("kind")
                 val rawSub = o.optString("subtitle")
-                val cleanSub = if (rawSub.startsWith("Отправлено на ПК") || rawSub.startsWith("Отправлено на телефон")) {
-                    rawSub
-                } else {
-                    val mbMatch = mbRegex.find(rawSub)?.groupValues?.getOrNull(1)?.replace('.', ',')
-                    when (kind) {
-                        "file_up" -> if (mbMatch != null) "Отправлено на ПК • $mbMatch" else "Отправлено на ПК"
-                        "file_down" -> if (mbMatch != null) "Отправлено на телефон • $mbMatch" else "Отправлено на телефон"
-                        else -> rawSub
+                var savedSpeedRoute = o.optString("speed_route").takeIf { it.isNotBlank() }
+
+                val srMatch = speedRouteRegex.find(rawSub)
+                if (savedSpeedRoute == null && srMatch != null) {
+                    val spd = srMatch.groupValues[1].replace('.', ',')
+                    val rt = when (srMatch.groupValues[2].trim()) {
+                        "LAN" -> "Wi-Fi"
+                        else -> srMatch.groupValues[2].trim()
                     }
+                    savedSpeedRoute = "$spd • $rt"
+                }
+
+                val mbMatch = mbRegex.find(rawSub)?.groupValues?.getOrNull(1)?.replace('.', ',')
+                val cleanSub = when (kind) {
+                    "file_up" -> if (mbMatch != null) "Отправлено на ПК • $mbMatch" else "Отправлено на ПК"
+                    "file_down" -> if (mbMatch != null) "Отправлено на телефон • $mbMatch" else "Отправлено на телефон"
+                    else -> rawSub
                 }
                 HistoryItem(
                     id = o.optString("id"),
                     kind = kind,
                     title = o.optString("title"),
                     subtitle = cleanSub,
+                    speedRoute = savedSpeedRoute,
                     timestampMs = o.optLong("ts")
                 )
             }.filter { it.kind == "file_up" || it.kind == "file_down" }
@@ -188,6 +199,9 @@ class QuickDropPrefs(context: Context) {
                     put("kind", item.kind)
                     put("title", item.title)
                     put("subtitle", item.subtitle)
+                    if (!item.speedRoute.isNullOrBlank()) {
+                        put("speed_route", item.speedRoute)
+                    }
                     put("ts", item.timestampMs)
                 }
             )

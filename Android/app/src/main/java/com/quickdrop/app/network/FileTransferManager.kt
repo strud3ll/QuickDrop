@@ -149,7 +149,7 @@ object FileTransferManager {
             val route = when {
                 turboSession != null -> "Турбо 5 ГГц"
                 pc.viaTailscale -> "Tailscale"
-                else -> "LAN"
+                else -> "Wi-Fi"
             }
             val client = turboSession?.let { wifiBypass.createHttpClientForNetwork(it.network, longTransfer = true) }
                 ?: baseClient
@@ -235,16 +235,18 @@ object FileTransferManager {
                 appendSpeedLog(context, "TX", name, actualBytes, finalSpeed, route)
 
                 val sub = if (actualBytes > 0) {
-                    "Отправлено на ПК • ${formatSizeMb(actualBytes)} • ${formatSpeed(finalSpeed)} ($route)"
+                    "Отправлено на ПК • ${formatSizeMb(actualBytes)}"
                 } else {
-                    "Отправлено на ПК ($route)"
+                    "Отправлено на ПК"
                 }
+                val speedRoute = "${formatSpeed(finalSpeed)} • $route"
                 QuickDropState.pushHistory(
                     context,
                     HistoryItem(
                         kind = "file_up",
                         title = name,
-                        subtitle = sub
+                        subtitle = sub,
+                        speedRoute = speedRoute
                     )
                 )
             }
@@ -284,7 +286,7 @@ object FileTransferManager {
             val route = when {
                 turboSession != null -> "Турбо 5 ГГц"
                 pc.viaTailscale -> "Tailscale"
-                else -> "LAN"
+                else -> "Wi-Fi"
             }
             val client = turboSession?.let { wifiBypass.createHttpClientForNetwork(it.network, longTransfer = true) }
                 ?: wifiBypass.createHttpClient(
@@ -365,16 +367,18 @@ object FileTransferManager {
                 appendSpeedLog(context, "RX", fileName, totalBytes, speedMb, route)
 
                 val sub = if (totalBytes > 0) {
-                    "Отправлено на телефон • ${formatSizeMb(totalBytes)} • ${formatSpeed(speedMb)} ($route)"
+                    "Отправлено на телефон • ${formatSizeMb(totalBytes)}"
                 } else {
-                    "Отправлено на телефон ($route)"
+                    "Отправлено на телефон"
                 }
+                val speedRoute = "${formatSpeed(speedMb)} • $route"
                 QuickDropState.pushHistory(
                     context,
                     HistoryItem(
                         kind = "file_down",
                         title = fileName,
-                        subtitle = sub
+                        subtitle = sub,
+                        speedRoute = speedRoute
                     )
                 )
                 DownloadedFile(
